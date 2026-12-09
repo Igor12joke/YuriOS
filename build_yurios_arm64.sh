@@ -51,9 +51,16 @@ if [[ $CLEAN_BUILD -eq 0 && -f "$IMG_NAME" ]]; then
   REUSE_IMAGE=1
   echo "[1/7] Found existing $IMG_NAME — checking unpacked rootfs (use --clean for fresh build)..."
 else
+  if [[ -f "$TARBALL" ]] && ! gzip -t "$TARBALL" 2>/dev/null; then
+    echo "[!] Cached $TARBALL is corrupted/truncated — removing and re-downloading..."
+    rm -f "$TARBALL"
+  fi
   if [[ ! -f "$TARBALL" ]]; then
     echo "[1/7] Downloading Arch Linux ARM aarch64 rootfs..."
-    curl -L --fail "$ALARM_URL" -o "$TARBALL"
+    rm -f "$TARBALL.part"
+    curl -L --fail --retry 3 "$ALARM_URL" -o "$TARBALL.part"
+    gzip -t "$TARBALL.part"
+    mv "$TARBALL.part" "$TARBALL"
   else
     echo "[1/7] Using cached $TARBALL"
   fi
@@ -85,9 +92,15 @@ mount "${LOOP_DEV}p1" "$ROOTFS_DIR/boot"
 if [[ -f "$ROOTFS_DIR/etc/pacman.conf" && -d "$ROOTFS_DIR/usr/bin" ]]; then
   echo "[3/7] Rootfs already unpacked — skipping tarball extraction!"
 else
+  if [[ -f "$TARBALL" ]] && ! gzip -t "$TARBALL" 2>/dev/null; then
+    rm -f "$TARBALL"
+  fi
   if [[ ! -f "$TARBALL" ]]; then
     echo "[3/7] Downloading Arch Linux ARM aarch64 rootfs..."
-    curl -L --fail "$ALARM_URL" -o "$TARBALL"
+    rm -f "$TARBALL.part"
+    curl -L --fail --retry 3 "$ALARM_URL" -o "$TARBALL.part"
+    gzip -t "$TARBALL.part"
+    mv "$TARBALL.part" "$TARBALL"
   fi
   echo "[3/7] Extracting Arch Linux ARM rootfs..."
   bsdtar -xpf "$TARBALL" -C "$ROOTFS_DIR"

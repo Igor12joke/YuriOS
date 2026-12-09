@@ -1,0 +1,7 @@
+*.img
+*.qcow2
+*.tar.gz
+*.tar.xz
+*.log
+yurios_build_arm64/
+__pycache__/

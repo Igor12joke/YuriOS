@@ -16,9 +16,16 @@ fi
 GPU_ARGS=(-device virtio-gpu-pci,xres=720,yres=1280)
 DISP_ARGS=()
 if [[ "${2:-}" != "--nogl" ]] && qemu-system-aarch64 -device help 2>/dev/null | grep -q "virtio-gpu-gl-pci"; then
-  echo "[*] Enabling 3D virgl GPU acceleration (virtio-gpu-gl-pci + gtk,gl=on)"
-  GPU_ARGS=(-device virtio-gpu-gl-pci,xres=720,yres=1280)
-  DISP_ARGS=(-display gtk,gl=on)
+  if qemu-system-aarch64 -display help 2>/dev/null | grep -qw "sdl"; then
+    echo "[*] Enabling 3D virgl GPU acceleration (virtio-gpu-gl-pci + sdl,gl=on)"
+    GPU_ARGS=(-device virtio-gpu-gl-pci,xres=720,yres=1280)
+    DISP_ARGS=(-display sdl,gl=on)
+  else
+    echo "[*] Enabling 3D virgl GPU acceleration (virtio-gpu-gl-pci + gtk,gl=on via X11)"
+    export GDK_BACKEND=x11
+    GPU_ARGS=(-device virtio-gpu-gl-pci,xres=720,yres=1280)
+    DISP_ARGS=(-display gtk,gl=on)
+  fi
 else
   echo "[!] virtio-gpu-gl-pci not available — falling back to software virtio-gpu-pci"
 fi

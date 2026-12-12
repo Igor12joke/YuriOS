@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# YuriOS ARM64 (aarch64) Image Builder for Arch Linux x86_64
-# Supports fast incremental rebuilds if rootfs in yurios-arm64.img is already unpacked.
-# Place any *.png file next to this script to use it as the Plymouth boot splash.
-# Pass --clean to force a full scratch rebuild.
+# YuriOS ARM64 (aarch64) Image Builder (.img + .qcow2)
+# Modes: --phone (default), --handheld, --tablet, --pc
+# Flags: --clean (fresh scratch build), --sync-ui (fast /opt/yuriui + mode sync only)
 
 IMG_NAME="yurios-arm64.img"
 QCOW_NAME="yurios-arm64.qcow2"
@@ -14,20 +13,45 @@ ROOTFS_DIR="$WORK_DIR/rootfs"
 TARBALL="$WORK_DIR/ArchLinuxARM-aarch64-latest.tar.gz"
 ALARM_URL="http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz"
 CLEAN_BUILD=0
+SYNC_UI_ONLY=0
+UI_MODE="phone"
 
-if [[ "${1:-}" == "--clean" ]]; then
-  CLEAN_BUILD=1
-fi
+for arg in "$@"; do
+  case "$arg" in
+    --clean) CLEAN_BUILD=1 ;;
+    --sync-ui) SYNC_UI_ONLY=1 ;;
+    --phone|--mobile) UI_MODE="phone" ;;
+    --handheld|--xmb) UI_MODE="handheld" ;;
+    --tablet) UI_MODE="tablet" ;;
+    --pc|--desktop) UI_MODE="pc" ;;
+    -h|--help)
+      echo "Usage: sudo $0 [--phone|--handheld|--tablet|--pc] [--sync-ui] [--clean]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg"
+      echo "Usage: sudo $0 [--phone|--handheld|--tablet|--pc] [--sync-ui] [--clean]"
+      exit 1
+      ;;
+  esac
+done
+
+case "$UI_MODE" in
+  phone)    YURI_FLAG="" ;;
+  handheld) YURI_FLAG="--xmb" ;;
+  tablet)   YURI_FLAG="--tablet" ;;
+  pc)       YURI_FLAG="--pc" ;;
+esac
 
 if [[ $EUID -ne 0 ]]; then
-  echo "Run as root: sudo $0 [--clean]"
+  echo "Run as root: sudo $0 [--phone|--handheld|--tablet|--pc] [--sync-ui] [--clean]"
   exit 1
 fi
 
-for cmd in parted mkfs.fat mkfs.ext4 losetup bsdtar curl qemu-img arch-chroot; do
+for cmd in parted mkfs.fat mkfs.ext4 losetup bsdtar curl qemu-img arch-chroot git; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "Missing dependency: $cmd"
-    echo "Install on Arch: sudo pacman -S --needed arch-install-scripts qemu-user-static qemu-user-static-binfmt dosfstools e2fsprogs parted libarchive curl qemu-img"
+    echo "Install on Arch: sudo pacman -S --needed arch-install-scripts qemu-user-static qemu-user-static-binfmt dosfstools e2fsprogs parted libarchive curl qemu-img git"
     exit 1
   fi
 done
@@ -37,19 +61,18 @@ if [[ ! -f /usr/bin/qemu-aarch64-static ]]; then
   exit 1
 fi
 
-SPLASH_IMG="$(ls -1 *.png *.jpg *.jpeg *.webp assets/*.png assets/*.jpg assets/*.jpeg assets/*.webp 2>/dev/null | head -n1 || true)"
-if [[ -n "$SPLASH_IMG" ]]; then
-  echo "[*] Found splash image for Plymouth: $SPLASH_IMG"
-else
-  echo "[!] No *.png/*.jpg/*.jpeg/*.webp found in $(pwd) — Plymouth will use fallback text/default."
+if [[ $SYNC_UI_ONLY -eq 1 && ! -f "$IMG_NAME" ]]; then
+  echo "Cannot use --sync-ui: $IMG_NAME does not exist yet. Run a normal build first."
+  exit 1
 fi
 
+SPLASH_IMG="$(ls -1 *.png *.jpg *.jpeg *.webp assets/*.png assets/*.jpg assets/*.jpeg assets/*.webp 2>/dev/null | head -n1 || true)"
 mkdir -p "$WORK_DIR" "$ROOTFS_DIR"
 
 REUSE_IMAGE=0
 if [[ $CLEAN_BUILD -eq 0 && -f "$IMG_NAME" ]]; then
   REUSE_IMAGE=1
-  echo "[1/7] Found existing $IMG_NAME — checking unpacked rootfs (use --clean for fresh build)..."
+  echo "[1/7] Found existing $IMG_NAME (mode=$UI_MODE, sync_ui=$SYNC_UI_ONLY)"
 else
   if [[ -f "$TARBALL" ]] && ! gzip -t "$TARBALL" 2>/dev/null; then
     echo "[!] Cached $TARBALL is corrupted/truncated — removing and re-downloading..."
@@ -89,6 +112,62 @@ mount "${LOOP_DEV}p2" "$ROOTFS_DIR"
 mkdir -p "$ROOTFS_DIR/boot"
 mount "${LOOP_DEV}p1" "$ROOTFS_DIR/boot"
 
+# Fast --sync-ui path: update /opt/yuriui + mode + .xinitrc only
+if [[ $SYNC_UI_ONLY -eq 1 ]]; then
+  if [[ ! -d "$ROOTFS_DIR/etc" ]]; then
+    echo "Rootfs in $IMG_NAME is empty; run without --sync-ui."
+    exit 1
+  fi
+  echo "[*] Fast sync: updating /opt/yuriui & setting mode='$UI_MODE' ($YURI_FLAG)..."
+  cp /usr/bin/qemu-aarch64-static "$ROOTFS_DIR/usr/bin/"
+  printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > "$ROOTFS_DIR/etc/resolv.conf"
+  echo "$UI_MODE" > "$ROOTFS_DIR/etc/yurios-mode"
+  echo "$UI_MODE" > "$(pwd)/.yurios_last_mode"
+
+  cat > "$ROOTFS_DIR/home/yuri/.xinitrc" <<XINIT
+#!/bin/sh
+export QT_QPA_PLATFORM=xcb
+export QTWEBENGINE_DISABLE_SANDBOX=1
+export YURIOS=1
+export YURIOS_MODE="$UI_MODE"
+xsetroot -cursor_name left_ptr &
+openbox &
+sleep 0.4
+cd /opt/yuriui
+while true; do
+  python3 /opt/yuriui/main.py --yurios $YURI_FLAG || true
+  sleep 1
+done
+XINIT
+  chmod +x "$ROOTFS_DIR/home/yuri/.xinitrc"
+
+  arch-chroot "$ROOTFS_DIR" /usr/bin/qemu-aarch64-static /bin/bash -c '
+    set -e
+    git config --global --add safe.directory /opt/yuriui || true
+    if [[ -d /opt/yuriui/.git ]]; then
+      git -c safe.directory=/opt/yuriui -C /opt/yuriui fetch origin --prune
+      git -c safe.directory=/opt/yuriui -C /opt/yuriui reset --hard origin/master
+      git -c safe.directory=/opt/yuriui -C /opt/yuriui clean -fd
+    else
+      rm -rf /opt/yuriui
+      git clone https://github.com/Igor12joke/YuriUI-Repo.git /opt/yuriui
+    fi
+    chown -R yuri:yuri /opt/yuriui /home/yuri/.xinitrc
+    grep -m1 "YURIUI_VERSION" /opt/yuriui/main.py || true
+  '
+  rm -f "$ROOTFS_DIR/usr/bin/qemu-aarch64-static"
+  sync
+  umount -R "$ROOTFS_DIR"
+  losetup -d "$LOOP_DEV"
+  trap - EXIT
+  echo "[*] Updating QCOW2 ($QCOW_NAME)..."
+  rm -f "$QCOW_NAME"
+  qemu-img convert -f raw -O qcow2 "$IMG_NAME" "$QCOW_NAME"
+  chown "${SUDO_USER:-$USER}:${SUDO_USER:-$USER}" "$IMG_NAME" "$QCOW_NAME" "$(pwd)/.yurios_last_mode" 2>/dev/null || true
+  echo "Fast sync complete! Mode: $UI_MODE. Run: ./run_yurios_qemu.sh"
+  exit 0
+fi
+
 if [[ -f "$ROOTFS_DIR/etc/pacman.conf" && -d "$ROOTFS_DIR/usr/bin" ]]; then
   echo "[3/7] Rootfs already unpacked — skipping tarball extraction!"
 else
@@ -110,6 +189,8 @@ fi
 echo "[4/7] Preparing chroot + qemu-aarch64-static..."
 cp /usr/bin/qemu-aarch64-static "$ROOTFS_DIR/usr/bin/"
 printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > "$ROOTFS_DIR/etc/resolv.conf"
+echo "$UI_MODE" > "$ROOTFS_DIR/etc/yurios-mode"
+echo "$UI_MODE" > "$(pwd)/.yurios_last_mode"
 
 rm -f "$ROOTFS_DIR/root/yurios_splash_src" "$ROOTFS_DIR/root/yurios_splash.png"
 if [[ -n "$SPLASH_IMG" ]]; then
@@ -124,10 +205,19 @@ UUID=$ROOT_UUID  /      ext4  defaults,noatime  0 1
 UUID=$BOOT_UUID  /boot  vfat  defaults,umask=0077  0 2
 FSTAB_EOF
 
-echo "[5/7] Configuring YuriOS system, packages & YuriUI inside ARM64 chroot..."
+echo "[5/7] Configuring YuriOS system, packages & YuriUI ($UI_MODE) inside ARM64 chroot..."
 cat > "$ROOTFS_DIR/root/setup_yurios.sh" <<'CHROOT_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+
+UI_MODE="$(cat /etc/yurios-mode 2>/dev/null || echo phone)"
+case "$UI_MODE" in
+  phone)    YURI_FLAG="" ;;
+  handheld) YURI_FLAG="--xmb" ;;
+  tablet)   YURI_FLAG="--tablet" ;;
+  pc)       YURI_FLAG="--pc" ;;
+  *)        YURI_FLAG="" ;;
+esac
 
 chmod 1777 /tmp /var/tmp
 sed -i 's/^#DisableSandbox/DisableSandbox/' /etc/pacman.conf
@@ -148,10 +238,11 @@ pacman -S --noconfirm --needed \
 pacman -S --noconfirm --needed python-pyqt6-webengine python-pyqt6-multimedia adwaita-cursors || true
 
 echo "yurios" > /etc/hostname
-cat > /etc/yurios-release <<'YREL'
+cat > /etc/yurios-release <<YREL
 NAME="YuriOS"
 ID=yurios
 ARCH=aarch64
+MODE=$UI_MODE
 YREL
 cat > /etc/os-release <<'OSREL'
 NAME="YuriOS"
@@ -196,17 +287,18 @@ cat > /home/yuri/.config/openbox/rc.xml <<'OBXML'
 </openbox_config>
 OBXML
 
-cat > /home/yuri/.xinitrc <<'XINIT'
+cat > /home/yuri/.xinitrc <<XINIT
 #!/bin/sh
 export QT_QPA_PLATFORM=xcb
 export QTWEBENGINE_DISABLE_SANDBOX=1
 export YURIOS=1
+export YURIOS_MODE="$UI_MODE"
 xsetroot -cursor_name left_ptr &
 openbox &
 sleep 0.4
 cd /opt/yuriui
 while true; do
-  python3 /opt/yuriui/main.py --yurios || true
+  python3 /opt/yuriui/main.py --yurios $YURI_FLAG || true
   sleep 1
 done
 XINIT
@@ -228,7 +320,6 @@ AUTOLOG
 
 systemctl enable NetworkManager
 
-# Configure Plymouth custom splash if an image (*.png/*.jpg/*.jpeg/*.webp) was provided
 if [[ -f /root/yurios_splash_src ]]; then
   mkdir -p /usr/share/plymouth/themes/yurios
   python3 -c 'from PIL import Image; Image.open("/root/yurios_splash_src").convert("RGBA").save("/usr/share/plymouth/themes/yurios/splash.png")'
@@ -331,6 +422,6 @@ trap - EXIT
 echo "[7/7] Converting to QCOW2 ($QCOW_NAME)..."
 rm -f "$QCOW_NAME"
 qemu-img convert -f raw -O qcow2 "$IMG_NAME" "$QCOW_NAME"
-chown "${SUDO_USER:-$USER}:${SUDO_USER:-$USER}" "$IMG_NAME" "$QCOW_NAME" 2>/dev/null || true
+chown "${SUDO_USER:-$USER}:${SUDO_USER:-$USER}" "$IMG_NAME" "$QCOW_NAME" "$(pwd)/.yurios_last_mode" 2>/dev/null || true
 
-echo "Done! Test in QEMU with: ./run_yurios_qemu.sh"
+echo "Done! Mode: $UI_MODE. Test in QEMU with: ./run_yurios_qemu.sh"

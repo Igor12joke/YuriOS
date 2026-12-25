@@ -7,8 +7,8 @@ set -euo pipefail
 
 IMG_NAME="yurios-debian-arm64.img"
 QCOW_NAME="yurios-debian-arm64.qcow2"
-IMG_SIZE_MB=6144
-DEBIAN_SUITE="${DEBIAN_SUITE:-bookworm}"
+IMG_SIZE_MB=${IMG_SIZE_MB:-4096}
+DEBIAN_SUITE="${DEBIAN_SUITE:-trixie}"
 DEBIAN_MIRROR="${DEBIAN_MIRROR:-http://deb.debian.org/debian}"
 WORK_DIR="$(pwd)/yurios_build_debian_arm64"
 ROOTFS_DIR="$WORK_DIR/rootfs"
@@ -147,14 +147,30 @@ if [[ $SYNC_UI_ONLY -eq 1 ]]; then
   exit 0
 fi
 
-PKGS="systemd,systemd-sysv,dbus-broker,networkmanager,wpa-supplicant,rfkill,bluez,xserver-xorg-core,xserver-xorg-input-libinput,xinit,x11-xserver-utils,unclutter,openbox,mesa-utils,python3-pyqt6,python3-pyqt6.qtwebengine,python3-pil,sudo,git,ca-certificates,kmod,udev"
+PKGS="systemd,systemd-sysv,dbus-broker,rfkill,bluez,xserver-xorg-core,xserver-xorg-input-libinput,xinit,x11-xserver-utils,unclutter,openbox,mesa-utils,python3-pyqt6,python3-pyqt6.qtwebengine,python3-pil,sudo,git,ca-certificates,kmod,udev"
 
 if [[ ! -f "$ROOTFS_DIR/etc/debian_version" ]]; then
   if command -v mmdebstrap >/dev/null 2>&1; then
     mmdebstrap --arch=arm64 --variant=minbase --include="$PKGS" "$DEBIAN_SUITE" "$ROOTFS_DIR" "$DEBIAN_MIRROR"
   else
-    debootstrap --arch=arm64 --variant=minbase --include="$PKGS" "$DEBIAN_SUITE" "$ROOTFS_DIR" "$DEBIAN_MIRROR"
+    debootstrap --arch=arm64 --variant=minbase --components=main,contrib,non-free-firmware --include="$PKGS" "$DEBIAN_SUITE" "$ROOTFS_DIR" "$DEBIAN_MIRROR"
   fi
+else
+  echo "[*] Base Debian system detected — syncing suite to $DEBIAN_SUITE & running apt update/full-upgrade..."
+  if [[ -f "$ROOTFS_DIR/etc/apt/sources.list" ]]; then
+    sed -i "s/bookworm/$DEBIAN_SUITE/g" "$ROOTFS_DIR/etc/apt/sources.list"
+  fi
+  chroot "$ROOTFS_DIR" /bin/bash -c "
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    export PATH="/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+    dpkg --configure -a --force-confdef --force-confold || true
+    apt-get -f install -y --no-install-recommends || true
+    apt-get update
+    apt-get -y --no-install-recommends -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade
+    apt-get -y autoremove --purge || true
+    apt-get -y autoclean || true
+  "
 fi
 
 echo "$UI_MODE" > "$ROOTFS_DIR/etc/yurios-mode"
@@ -167,34 +183,45 @@ BASE=debian
 MODE=$UI_MODE
 YREL
 
-ROOT_UUID=$(blkid -s UUID -o value "${LOOP_DEV}p2")
-BOOT_UUID=$(blkid -s UUID -o value "${LOOP_DEV}p1")
+ROOT_UUID=$(blkid -s UUID -o value "${LOOP_DEV}p2" || true)
+BOOT_UUID=$(blkid -s UUID -o value "${LOOP_DEV}p1" || true)
+rm -f "$ROOTFS_DIR/etc/systemd/system/boot.mount" "$ROOTFS_DIR/etc/systemd/system/local-fs.target.wants/boot.mount"
+rm -rf "$ROOTFS_DIR/etc/systemd/system/boot.mount.d"
 cat > "$ROOTFS_DIR/etc/fstab" <<FSTAB_EOF
-UUID=$ROOT_UUID  /      ext4  defaults,noatime  0 1
-UUID=$BOOT_UUID  /boot  vfat  defaults,umask=0077  0 2
+${ROOT_UUID:+UUID=$ROOT_UUID}  /      ext4  defaults,noatime  0 1
+${BOOT_UUID:+UUID=$BOOT_UUID}  /boot  vfat  defaults,umask=0077,nofail,x-systemd.device-timeout=5s  0 2
 FSTAB_EOF
+sed -i '/67A2-56B6/d' "$ROOTFS_DIR/etc/fstab" 2>/dev/null || true
 
 # Configfs USB CDC ACM gadget (acm.gs0) + agetty
 cat > "$ROOTFS_DIR/usr/local/bin/yuriui-adbd.sh" <<'GADGET'
 #!/usr/bin/env bash
 set -euo pipefail
 LOG="/run/yuriui-adbd.log"
+modprobe libcomposite 2>/dev/null || true
+if ! mountpoint -q /sys/kernel/config 2>/dev/null; then
+  mount -t configfs none /sys/kernel/config 2>/dev/null || true
+fi
 mkdir -p /sys/kernel/config/usb_gadget/g1
 cd /sys/kernel/config/usb_gadget/g1
-echo 0x1d6b > idVendor
-echo 0x0104 > idProduct
-mkdir -p strings/0x409
-echo "yurios001" > strings/0x409/serialnumber
-echo "YuriOS" > strings/0x409/manufacturer
-echo "YuriOS ACM Serial" > strings/0x409/product
-mkdir -p configs/c.1/strings/0x409
-echo "CDC ACM" > configs/c.1/strings/0x409/configuration
-mkdir -p functions/acm.gs0
-ln -sf functions/acm.gs0 configs/c.1/
-UDC=$(ls /sys/class/udc | head -n1 || true)
+echo 0x1d6b > idVendor 2>/dev/null || true
+echo 0x0104 > idProduct 2>/dev/null || true
+mkdir -p strings/0x409 configs/c.1/strings/0x409 functions/acm.gs0
+echo "yurios001" > strings/0x409/serialnumber 2>/dev/null || true
+echo "YuriOS" > strings/0x409/manufacturer 2>/dev/null || true
+echo "YuriOS ACM Serial" > strings/0x409/product 2>/dev/null || true
+echo "CDC ACM" > configs/c.1/strings/0x409/configuration 2>/dev/null || true
+ln -sfn functions/acm.gs0 configs/c.1/acm.gs0
+UDC=$(ls /sys/class/udc 2>/dev/null | head -n1 || true)
 if [[ -n "$UDC" ]]; then
-  echo "$UDC" > UDC
+  cur_udc=$(cat UDC 2>/dev/null || true)
+  if [[ "$cur_udc" != "$UDC" ]]; then
+    echo "" > UDC 2>/dev/null || true
+    echo "$UDC" > UDC 2>/dev/null || true
+  fi
   echo "$(date -Iseconds) bound acm.gs0 to $UDC" >> "$LOG"
+else
+  echo "$(date -Iseconds) no UDC found (skipping bind)" >> "$LOG"
 fi
 GADGET
 chmod +x "$ROOTFS_DIR/usr/local/bin/yuriui-adbd.sh"
@@ -239,18 +266,70 @@ else
   git clone https://github.com/Igor12joke/YuriUI-Repo.git "$ROOTFS_DIR/opt/yuriui"
 fi
 
+mount -t proc proc "$ROOTFS_DIR/proc" 2>/dev/null || true
+mount -t sysfs sys "$ROOTFS_DIR/sys" 2>/dev/null || true
+mount --bind /dev "$ROOTFS_DIR/dev" 2>/dev/null || true
+mount -t devpts devpts "$ROOTFS_DIR/dev/pts" 2>/dev/null || true
+
 chroot "$ROOTFS_DIR" /bin/bash -c '
   set -e
+  export DEBIAN_FRONTEND=noninteractive
+  export LC_ALL=C.UTF-8 LANG=C.UTF-8
+  apt-get update
+  apt-get install -y --no-install-recommends passwd adduser sudo network-manager wpasupplicant locales
   if ! id -u yuri >/dev/null 2>&1; then
-    useradd -m -G sudo,video,audio,input -s /bin/bash yuri
+    if command -v useradd >/dev/null 2>&1; then
+      useradd -m -G sudo,video,audio,input -s /bin/bash yuri
+    elif command -v adduser >/dev/null 2>&1; then
+      adduser --disabled-password --gecos "" --shell /bin/bash yuri
+      for grp in sudo video audio input; do
+        getent group "$grp" >/dev/null 2>&1 && usermod -aG "$grp" yuri || true
+      done
+    else
+      echo "yuri:x:1000:1000:YuriOS User:/home/yuri:/bin/bash" >> /etc/passwd
+      echo "yuri:x:1000:" >> /etc/group
+      mkdir -p /home/yuri
+    fi
   fi
-  echo "yuri:yuri" | chpasswd
-  echo "root:yuri" | chpasswd
+  if command -v chpasswd >/dev/null 2>&1; then
+    echo "yuri:yuri" | chpasswd
+    echo "root:yuri" | chpasswd
+  elif command -v usermod >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; then
+    HASH="$(openssl passwd -6 yuri)"
+    usermod -p "$HASH" yuri || true
+    usermod -p "$HASH" root || true
+  fi
   echo "%sudo ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/99-yuri-nopasswd
   chmod 440 /etc/sudoers.d/99-yuri-nopasswd
-  systemctl enable dbus-broker.service NetworkManager.service yuriui-acm.service getty@tty1.service getty@ttyGS0.service || true
-  systemctl enable bluetooth.service 2>/dev/null || true
-  chown -R yuri:yuri /opt/yuriui /home/yuri
+  mkdir -p /etc/X11/xorg.conf.d
+  cat > /etc/X11/Xwrapper.config <<'XWRAP'
+allowed_users=anybody
+needs_root_rights=yes
+XWRAP
+  cat > /etc/X11/xorg.conf.d/20-modesetting.conf <<'XMOD'
+Section "Device"
+    Identifier "YuriOS GPU"
+    Driver "modesetting"
+    Option "AccelMethod" "glamor"
+EndSection
+XMOD
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl unmask boot.mount 2>/dev/null || true
+    if [[ "$UI_MODE" == "phone" ]]; then
+      systemctl mask systemd-binfmt.service proc-sys-fs-binfmt_misc.mount 2>/dev/null || true
+    fi
+    systemctl enable dbus-broker.service yuriui-acm.service yuriui.service getty@tty1.service getty@ttyGS0.service || true
+    systemctl enable NetworkManager.service 2>/dev/null || true
+    systemctl enable bluetooth.service 2>/dev/null || true
+  else
+    mkdir -p /etc/systemd/system/multi-user.target.wants /etc/systemd/system/getty.target.wants
+    for s in dbus-broker.service yuriui-acm.service yuriui.service NetworkManager.service; do
+      [[ -f "/lib/systemd/system/$s" || -f "/etc/systemd/system/$s" ]] && ln -sf "/etc/systemd/system/$s" "/etc/systemd/system/multi-user.target.wants/$s" 2>/dev/null || true
+    done
+    ln -sf /lib/systemd/system/getty@.service /etc/systemd/system/getty.target.wants/getty@tty1.service 2>/dev/null || true
+    ln -sf /lib/systemd/system/getty@.service /etc/systemd/system/getty.target.wants/getty@ttyGS0.service 2>/dev/null || true
+  fi
+  chown -R yuri:yuri /opt/yuriui /home/yuri || true
 '
 
 sync
@@ -261,3 +340,9 @@ trap - EXIT
 rm -f "$QCOW_NAME"
 qemu-img convert -f raw -O qcow2 "$IMG_NAME" "$QCOW_NAME"
 echo "Done: $IMG_NAME and $QCOW_NAME (Debian $DEBIAN_SUITE arm64, mode=$UI_MODE)."
+chown "${SUDO_USER:-$USER}:${SUDO_USER:-$USER}" "$IMG_NAME" "$QCOW_NAME" 2>/dev/null || true
+chmod 664 "$QCOW_NAME" 2>/dev/null || true
+echo "Tip for phone Mass Storage: use --sync-ui or set IMG_SIZE_MB=4096 for smaller images."
+if [[ "${EXPORT_ROOTFS_TAR:-0}" == "1" ]]; then
+  tar -czf "yurios-debian-${UI_MODE}-rootfs.tar.gz" -C "$ROOTFS_DIR" . 2>/dev/null || true
+fi

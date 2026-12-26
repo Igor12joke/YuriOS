@@ -4,7 +4,6 @@
 
 ## Guides / Гайди / Гайды
 - [Українська](Guides/Language/UK/README.md)
-- [Русский](Guides/Language/RU/README.md)
 - [English](Guides/Language/EN/README.md)
 
 ## Quick Start
@@ -13,3 +12,6 @@ chmod +x build_yurios_arm64.sh run_yurios_qemu.sh
 sudo ./build_yurios_arm64.sh
 ./run_yurios_qemu.sh
 ```
+
+Special Thanks To:
+@ziparchive1 ( XX11org ) - For Fixing Xorg
